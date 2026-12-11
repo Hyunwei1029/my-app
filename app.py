@@ -19,7 +19,7 @@ hide_menu_style = "<style>#MainMenu {visibility: hidden;} footer {visibility: hi
 st.markdown(hide_menu_style, unsafe_allow_html=True)
 
 st.title("📈 神秘代码检测系统V1")
-st.caption("冠希独家制作 | ⚡ 极速实时版 | 🌐 全功能+腾讯单股引擎")
+st.caption("冠希独家制作 | ⚡ 全实时动态版 | 🌐 新浪快照+腾讯单股引擎")
 
 def get_bj_time():
     return datetime.now(ZoneInfo("Asia/Shanghai")).strftime('%H:%M:%S')
@@ -28,7 +28,7 @@ def get_bj_date():
     return datetime.now(ZoneInfo("Asia/Shanghai")).date()
 
 # ==========================================
-# 2. 实时刷新与缓存管理机制 (侧边栏)
+# 2. 实时刷新与缓存管理机制
 # ==========================================
 with st.sidebar:
     st.header("⚙️ 实时数据控制")
@@ -41,7 +41,6 @@ with st.sidebar:
         
     st.caption(f"当前系统时间: {get_bj_time()}")
 
-# 只有勾选了自动刷新，页面才会定时重载
 if auto_refresh:
     st.markdown(f'<meta http-equiv="refresh" content="{refresh_interval}">', unsafe_allow_html=True)
 
@@ -76,9 +75,9 @@ def find_col(df, keywords):
     return None
 
 # ==========================================
-# 4. 数据获取 (全新多源容错底层)
+# 4. 数据获取 (极速多源容错底层)
 # ==========================================
-# 腾讯单股极速实时行情（用于 Tab 3 秒级跳动）
+# 腾讯单股极速实时行情
 @st.cache_data(ttl=1, show_spinner=False)
 def get_single_realtime_quote(code):
     try:
@@ -100,18 +99,34 @@ def get_single_realtime_quote(code):
     except: pass
     return None
 
-# 东方财富全市场快照（用于 Tab 1, 4, 5 扫描）
-@st.cache_data(ttl=30, show_spinner=False) 
+# 【核心替换】改用新浪全市场快照（彻底告别东方财富 push2 断连）
+@st.cache_data(ttl=15, show_spinner=False) 
 def get_market_spot():
+    # 源1: 新浪快照 (对海外包容度最高)
     try:
-        df = ak.stock_zh_a_spot_em()
-        df['代码'] = df['代码'].astype(str)
+        df = ak.stock_zh_a_spot()
+        # 新浪代码格式: sh600000, sz000001 -> 纯代码
+        df['纯代码'] = df['symbol'].astype(str).str[2:]
+        # 映射列名以便统一调用
+        df['代码'] = df['纯代码']
+        df['名称'] = df['name']
+        df['最新价'] = pd.to_numeric(df['trade'], errors='coerce')
+        df['涨跌幅'] = pd.to_numeric(df['changepercent'], errors='coerce')
+        df['换手率'] = pd.to_numeric(df['turnoverratio'], errors='coerce')
+        # 新浪市值单位是元，转为亿
+        df['流通市值'] = pd.to_numeric(df['mktcap'], errors='coerce') / 10000 
+        df['成交额'] = pd.to_numeric(df['amount'], errors='coerce')
         return df, None
     except Exception as e:
-        return pd.DataFrame(), f"行情快照失败: {str(e)[:30]}..."
+        # 源2: 东方财富备选
+        try:
+            df = ak.stock_zh_a_spot_em()
+            df['代码'] = df['代码'].astype(str)
+            return df, None
+        except Exception as e2:
+            return pd.DataFrame(), f"行情快照失败(新浪+东财均报错): {str(e2)[:40]}..."
 
-# 同花顺资金雷达
-@st.cache_data(ttl=60, show_spinner=False) 
+@st.cache_data(ttl=30, show_spinner=False) 
 def get_ths_fund_radar():
     try:
         industry_df = ak.stock_fund_flow_industry_ths(symbol="即时")
@@ -140,22 +155,11 @@ def get_ths_fund_radar():
                 stock_df['净额_亿'] = stock_df['主力净流入_亿'] - stock_df['主力净流出_亿']
         return top_inds, stock_df, None
     except Exception as e:
-        return pd.DataFrame(), pd.DataFrame(), f"资金接口异常: {str(e)[:30]}..."
+        return pd.DataFrame(), pd.DataFrame(), f"同花顺资金接口异常: {str(e)[:30]}..."
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def get_stock_name(code):
-    try:
-        _, ths_df, _ = get_ths_fund_radar()
-        if ths_df.empty: return "未知"
-        res = ths_df[ths_df['代码'] == code]['名称'].values
-        return str(res[0]) if len(res) > 0 else "未知"
-    except: return "未知"
-
-# 【核心修复】K线获取：彻底解决列数报错，采用 腾讯主 + 新浪备
-@st.cache_data(ttl=600, show_spinner=False) 
+@st.cache_data(ttl=300, show_spinner=False) 
 def get_stock_hist(symbol_code):
     symbol_code = str(symbol_code).zfill(6)
-    # 源1: 腾讯 (最稳定，海外不拦截)
     try:
         symbol = "sh" + symbol_code if symbol_code.startswith('6') else "sz" + symbol_code
         url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},day,,,120,qfq"
@@ -164,7 +168,7 @@ def get_stock_hist(symbol_code):
             kline_data = res['data'][symbol].get('qfqday') or res['data'][symbol].get('day')
             if kline_data:
                 df = pd.DataFrame(kline_data)
-                df = df.iloc[:, :6] # 强制取前6列，绝不报列数不匹配的错
+                df = df.iloc[:, :6]
                 df.columns = ['日期', '开盘', '收盘', '最高', '最低', '成交量']
                 df['成交量'] = pd.to_numeric(df['成交量'], errors='coerce') * 100 
                 for col in ['开盘', '收盘', '最高', '最低']:
@@ -172,7 +176,6 @@ def get_stock_hist(symbol_code):
                 df["日期"] = pd.to_datetime(df["日期"])
                 return df.tail(120).copy()
     except: pass
-    # 源2: 新浪 (兜底)
     try:
         symbol = "sh" + symbol_code if symbol_code.startswith('6') else "sz" + symbol_code
         df = ak.stock_zh_a_hist_sina(symbol=symbol)
@@ -206,17 +209,17 @@ if 'overnight_res' not in st.session_state: st.session_state.overnight_res = Non
 if 'volume_res' not in st.session_state: st.session_state.volume_res = None
 
 # ==========================================
-# 6. UI 构建 (5大核心 Tab)
+# 6. UI 构建
 # ==========================================
 tab1, tab2, tab3, tab4, tab5 = st.tabs(["🎯 短线优选池", "💰 资金雷达", "📊 个股诊断", "🌙 一夜持股法", "⚡ 量价异动雷达"])
 
 # ------------------------------------------
-# Tab 1: 短线优选池
+# Tab 1: 短线优选池 (加入实时刷新)
 # ------------------------------------------
 with tab1:
     st.markdown("### 🎯 技术面与资金面共振优选池")
-    if st.button("🚀 启动短线扫描", type="primary", use_container_width=True):
-        with st.spinner("正在计算..."):
+    if st.button("🚀 启动短线扫描 (实时刷新最新价)", type="primary", use_container_width=True):
+        with st.spinner("正在扫描并获取实时快照..."):
             _, stock_df, err = get_ths_fund_radar()
             if err or stock_df.empty: st.session_state.scan_res = f"error: {err}"
             else:
@@ -226,7 +229,7 @@ with tab1:
                 if not pct_col: st.session_state.scan_res = "error_pct"
                 else:
                     stock_df['涨跌幅_数值'] = stock_df[pct_col].apply(extract_float)
-                    candidates = stock_df[stock_df['涨跌幅_数值'] > 1.0].head(100)
+                    candidates = stock_df[stock_df['涨跌幅_数值'] > 1.0].head(80) # 限制数量防封
                     results = []
                     def analyze_candidate(row):
                         code = row['代码']; hist = get_stock_hist(code)
@@ -244,17 +247,33 @@ with tab1:
                         if is_breakout or is_second_wave:
                             return {"代码": code, "名称": row['名称'], "最新价": latest['收盘'], "涨跌幅(%)": row['涨跌幅_数值'], "换手率(%)": row.get('换手率', 0.0), "策略": "突破" if is_breakout else "龙回头", "量比": round(latest['成交量']/latest['VOL_MA5'], 2), "主力净流入(亿)": row.get('净额_亿', 0)}
                         return None
+                    
                     with ThreadPoolExecutor(max_workers=10) as executor:
                         futures = [executor.submit(analyze_candidate, row) for _, row in candidates.iterrows()]
                         for future in futures:
                             res = future.result()
                             if res: results.append(res)
-                    st.session_state.scan_res = pd.DataFrame(results)
+                    
+                    if results:
+                        df_res = pd.DataFrame(results)
+                        # 【最关键的一步】：用腾讯单股接口，强制刷新这批股票的最新价
+                        def update_realtime(idx):
+                            rt = get_single_realtime_quote(df_res.loc[idx, '代码'])
+                            if rt:
+                                df_res.loc[idx, '最新价'] = rt['price']
+                                df_res.loc[idx, '涨跌幅(%)'] = rt['pct_change']
+                        with ThreadPoolExecutor(max_workers=10) as executor:
+                            executor.map(update_realtime, df_res.index)
+                        
+                        st.session_state.scan_res = df_res
+                    else:
+                        st.session_state.scan_res = pd.DataFrame()
+
     if st.session_state.scan_res is not None:
         if isinstance(st.session_state.scan_res, str): st.error(f"获取数据失败: {st.session_state.scan_res}")
         elif st.session_state.scan_res.empty: st.warning("暂无符合条件股票。")
         else:
-            st.success(f"✅ 扫描完毕！共发现 {len(st.session_state.scan_res)} 只标的：")
+            st.success(f"✅ 扫描完毕！共发现 {len(st.session_state.scan_res)} 只标的 (已通过腾讯引擎刷新实时价)：")
             st.dataframe(st.session_state.scan_res.sort_values("涨跌幅(%)", ascending=False), use_container_width=True, hide_index=True)
 
 # ------------------------------------------
@@ -263,7 +282,7 @@ with tab1:
 with tab2:
     st.markdown("### 💰 资金面：同花顺资金雷达")
     if st.button("刷新资金雷达", type="primary"):
-        with st.spinner("加载中..."):
+        with st.spinner("加载最新资金流向..."):
             top_inds, stock_df, err = get_ths_fund_radar()
             if not err:
                 st.session_state.radar_inds = top_inds
@@ -283,10 +302,10 @@ with tab2:
         st.dataframe(df_show, use_container_width=True, hide_index=True)
 
 # ------------------------------------------
-# Tab 3: 个股诊断 (双引擎实时监控)
+# Tab 3: 个股诊断 (全功能 + 实时)
 # ------------------------------------------
 with tab3:
-    st.markdown("### 📊 极速个股诊断与实时监控")
+    st.markdown("### 📊 极速个股诊断与交易计划")
     col1, col2 = st.columns([3, 1])
     with col1:
         code_input = st.text_input("输入股票代码", value=st.session_state.diag_code, placeholder="如 002400", label_visibility="collapsed")
@@ -298,25 +317,15 @@ with tab3:
 
     if st.session_state.diag_code:
         code = st.session_state.diag_code
-        with st.spinner("获取历史K线与实时快照..."):
+        with st.spinner("获取深度指标与实时快照..."):
             data = get_stock_hist(code)
             rt = get_single_realtime_quote(code)
         
         if data is None or data.empty:
             st.error(f"❌ 无法获取 {code} 的K线数据。")
         else:
+            # 合并实时数据
             if rt is not None:
-                # 顶部实时大屏
-                st.markdown(f"""
-                    <div style="background-color: #131722; padding: 15px; border-radius: 8px; display: flex; justify-content: space-between; color: white; font-family: monospace;">
-                        <div style="font-size: 24px; font-weight: bold; color: #FF3B30;">{rt['name']} ({code})</div>
-                        <div style="font-size: 28px; font-weight: bold; color: {'#FF3B30' if rt['pct_change']>=0 else '#00E676'};">
-                            {rt['price']:.2f} <span style="font-size: 18px;">({rt['pct_change']:+.2f}%)</span>
-                        </div>
-                    </div>
-                """, unsafe_allow_html=True)
-                
-                # 合并实时价格到日K最后一行
                 last_date = data.iloc[-1]['日期'].date()
                 today = get_bj_date()
                 if last_date < today:
@@ -324,10 +333,60 @@ with tab3:
                     data = pd.concat([data, new_row], ignore_index=True)
                 else:
                     data.loc[data.index[-1], ['收盘', '最高', '最低', '开盘', '成交量']] = [rt['price'], rt['high'], rt['low'], rt['open'], rt['volume']]
-                
-            data = calc_technical_indicators(data)
             
-            # 专业深色图表绘制
+            data = calc_technical_indicators(data)
+            latest = data.iloc[-1]
+            prev = data.iloc[-2] if len(data) > 1 else latest
+            
+            stock_name = rt['name'] if rt else "未知"
+            turnover = 0.0
+            _, ths_df, _ = get_ths_fund_radar()
+            if not ths_df.empty and code in ths_df['代码'].values:
+                turnover = ths_df[ths_df['代码'] == code]['换手率'].values[0]
+
+            vol_ratio = latest['成交量'] / latest['VOL_MA5'] if latest['VOL_MA5'] > 0 else 0
+            vol_status = "放量" if vol_ratio >= 1.2 else ("缩量" if vol_ratio <= 0.8 else "平量")
+            pct_change = ((latest['收盘'] - prev['收盘']) / prev['收盘'] * 100) if prev['收盘'] != 0 else 0
+            is_bull = latest['MA5'] > latest['MA10'] > latest['MA20']
+            
+            if is_bull and vol_ratio >= 1.2:
+                pos, buy, sl, tp = "6-7成", f"{latest['MA5']:.2f} - {latest['收盘']:.2f}", f"{latest['MA20']:.2f} (防守线)", f"{latest['收盘'] * 1.1:.2f} (第一目标)"
+                summary, color = "均线多头，且今日放量，资金关注度高，适宜逢低做多。", "success"
+            elif not is_bull:
+                pos, buy, sl, tp = "0-1成", "暂不买入", "-", "-"
+                summary, color = "均线空头排列，属于左侧下跌通道，建议规避。", "error"
+            else:
+                pos, buy, sl, tp = "2-3成", f"{latest['MA20']:.2f} 附近低吸", f"{latest['收盘'] * 0.95:.2f}", f"{latest['收盘'] * 1.05:.2f}"
+                summary, color = "处于震荡期，需等待放量突破方向。", "warning"
+            
+            if rt is not None:
+                st.markdown(f"""
+                    <div style="background-color: #131722; padding: 15px; border-radius: 8px; display: flex; justify-content: space-between; color: white; font-family: monospace; margin-bottom: 15px;">
+                        <div style="font-size: 24px; font-weight: bold; color: #FF3B30;">{stock_name} ({code})</div>
+                        <div style="font-size: 28px; font-weight: bold; color: {'#FF3B30' if rt['pct_change']>=0 else '#00E676'};">
+                            {rt['price']:.2f} <span style="font-size: 18px;">({rt['pct_change']:+.2f}%)</span>
+                        </div>
+                    </div>
+                """, unsafe_allow_html=True)
+
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("现价", f"{latest['收盘']:.2f}", f"{pct_change:.2f}%")
+            c2.metric("最高/最低", f"{latest['最高']:.2f} / {latest['最低']:.2f}")
+            c3.metric("换手率", f"{turnover:.2f}%")
+            c4.metric("量比", f"{vol_ratio:.2f} ({vol_status})")
+            
+            st.divider()
+            
+            if color == "success": st.success(f"**综合诊断：** {summary}")
+            elif color == "error": st.error(f"**综合诊断：** {summary}")
+            else: st.warning(f"**综合诊断：** {summary}")
+            
+            pc1, pc2, pc3, pc4 = st.columns(4)
+            pc1.info(f"**建议仓位**\n\n{pos}"); pc2.success(f"**买入区间**\n\n{buy}")
+            pc3.error(f"**止损区间**\n\n{sl}"); pc4.warning(f"**止盈区间**\n\n{tp}")
+            
+            st.divider()
+
             fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.02, row_heights=[0.7, 0.15, 0.15])
             fig.add_trace(go.Candlestick(x=data["日期"], open=data["开盘"], high=data["最高"], low=data["最低"], close=data["收盘"], 
                                          increasing_line_color='#FF3B30', decreasing_line_color='#00E676',
@@ -349,7 +408,7 @@ with tab3:
             st.info(f"更新时间: {get_bj_time()} | 状态: {'⚡ 实时监控中' if auto_refresh else '⏸️ 已暂停 (左侧开启自动刷新)'}")
 
 # ------------------------------------------
-# Tab 4: 一夜持股法
+# Tab 4: 一夜持股法 (修复新浪字段)
 # ------------------------------------------
 with tab4:
     st.markdown("### 🌙 一夜持股法 (尾盘 14:30 狙击)")
@@ -372,7 +431,8 @@ with tab4:
                     if step2.empty: st.warning("⚠️ 没有满足【涨幅2-5% + 换手率5-10%】的股票。")
                     else:
                         def fetch_mv(row):
-                            row['流通市值_亿'] = extract_float(row.get('流通市值', 0)) / 100000000
+                            # 新浪的流通市值已经是“亿”为单位，这里直接提取
+                            row['流通市值_亿'] = extract_float(row.get('流通市值', 0))
                             return row
                         with ThreadPoolExecutor(max_workers=5) as executor:
                             step2_list = [f.result() for f in [executor.submit(fetch_mv, row) for _, row in step2.iterrows()] if f.result() is not None]
@@ -427,7 +487,7 @@ with tab5:
                 spot_df['涨跌幅_数值'] = spot_df['涨跌幅'].apply(extract_float)
                 cond_clean = (~spot_df['名称'].str.contains('ST|退', na=False)) & (~spot_df['代码'].str.startswith(('8', '4', '688')))
                 cond_turnover = (spot_df['换手率_数值'] >= 1.0) & (spot_df['换手率_数值'] <= 20.0)
-                active_pool = spot_df[cond_clean & cond_turnover].sort_values(by='成交额', ascending=False).head(800).copy()
+                active_pool = spot_df[cond_clean & cond_turnover].sort_values(by='成交额', ascending=False).head(500).copy()
                 
                 results = []; total = len(active_pool)
                 def calc_vol_ratio_and_tag(row):
