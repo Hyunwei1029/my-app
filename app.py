@@ -20,7 +20,7 @@ hide_menu_style = "<style>#MainMenu {visibility: hidden;} footer {visibility: hi
 st.markdown(hide_menu_style, unsafe_allow_html=True)
 
 st.title("📈 神秘代码检测系统V1")
-st.caption("冠希独家制作 | ⚡ 极速无感版 | 🚀 腾讯单股直读引擎")
+st.caption("冠希独家制作 | 🛡️ 极致防封版 | 🌐 动态伪装请求头")
 
 def get_bj_time():
     return datetime.now(ZoneInfo("Asia/Shanghai")).strftime('%H:%M:%S')
@@ -34,7 +34,7 @@ def get_bj_date():
 with st.sidebar:
     st.header("⚙️ 实时数据控制")
     auto_refresh = st.checkbox("开启无感实时监控 (需在交易时段)", value=False)
-    refresh_interval = st.select_slider("刷新频率 (秒)", options=[3, 5, 10, 30], value=5)
+    refresh_interval = st.select_slider("刷新频率 (秒)", options=[5, 10, 30, 60], value=10)
     
     if st.button("🗑️ 强制清除缓存并刷新", use_container_width=True):
         st.cache_data.clear()
@@ -46,110 +46,149 @@ if auto_refresh:
     st_autorefresh(interval=refresh_interval * 1000, key="data_refresh")
 
 # ==========================================
-# 3. 核心工具函数
+# 3. 核心工具函数与全局请求头
 # ==========================================
+# 伪装成真实的 Chrome 浏览器，防止被识别为爬虫
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Referer": "https://gu.qq.com/"
+}
+
 def extract_float(val):
     if pd.isna(val) or val is None: return 0.0
     if isinstance(val, (int, float)): return float(val)
     match = re.search(r"-?\d+\.?\d*", str(val))
     return float(match.group()) if match else 0.0
 
-# ==========================================
-# 4. 数据获取 (底层重构)
-# ==========================================
-# 【核心修复】：单股极速行情，直接带出换手率和市值
-@st.cache_data(ttl=1, show_spinner=False)
-def get_single_realtime_quote(code):
-    try:
-        symbol = "sh" + code if code.startswith('6') else "sz" + code
-        url = f"http://qt.gtimg.cn/q={symbol}"
-        res = requests.get(url, timeout=3)
-        res.encoding = 'gbk'
-        text = res.text
-        if '="' in text:
-            data_str = text.split('="')[1].split('"')[0]
-            parts = data_str.split('~')
-            if len(parts) > 44: # 确保数据长度足够
-                return {
-                    "name": parts[1], 
-                    "price": extract_float(parts[3]),
-                    "open": extract_float(parts[5]), 
-                    "volume": extract_float(parts[6]) * 100,
-                    "high": extract_float(parts[33]), 
-                    "low": extract_float(parts[34]),
-                    "pct_change": extract_float(parts[32]),
-                    "turnover": extract_float(parts[38]),    # 换手率直接读
-                    "market_cap": extract_float(parts[44])   # 流通市值直接读
-                }
-    except: pass
+def requests_get_with_retry(url, timeout=5, retries=3):
+    """带有重试机制的 Requests 请求"""
+    for i in range(retries):
+        try:
+            res = requests.get(url, headers=HEADERS, timeout=timeout)
+            if res.status_code == 200:
+                return res
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+            time.sleep(0.5)
+            continue
+        except Exception:
+            break
     return None
 
-# 全市场快照 (为 Tab 4, 5 准备)
-@st.cache_data(ttl=15, show_spinner=False) 
+# ==========================================
+# 4. 数据获取
+# ==========================================
+# 单股极速行情
+@st.cache_data(ttl=3, show_spinner=False)
+def get_single_realtime_quote(code):
+    symbol = "sh" + code if code.startswith('6') else "sz" + code
+    url = f"http://qt.gtimg.cn/q={symbol}"
+    res = requests_get_with_retry(url)
+    if res:
+        try:
+            res.encoding = 'gbk'
+            text = res.text
+            if '="' in text:
+                data_str = text.split('="')[1].split('"')[0]
+                parts = data_str.split('~')
+                if len(parts) > 44: 
+                    return {
+                        "name": parts[1], "price": extract_float(parts[3]),
+                        "open": extract_float(parts[5]), "volume": extract_float(parts[6]) * 100,
+                        "high": extract_float(parts[33]), "low": extract_float(parts[34]),
+                        "pct_change": extract_float(parts[32]), "turnover": extract_float(parts[38])
+                    }
+        except: pass
+    return None
+
+# 全市场快照 (降低并发 + 延迟防封)
+@st.cache_data(ttl=30, show_spinner=False) 
 def get_market_spot():
     try:
         stock_info = ak.stock_info_a_code_name()
         codes = stock_info['code'].astype(str).tolist()
         
         results = []
-        batch_size = 60 
+        batch_size = 50 # 减小批次
         
         def fetch_batch(batch_codes):
             symbols = ",".join(["sh" + c if c.startswith('6') else "sz" + c for c in batch_codes])
             url = f"http://qt.gtimg.cn/q={symbols}"
-            try:
-                res = requests.get(url, timeout=3)
-                res.encoding = 'gbk'
-                lines = res.text.strip().split(';')
-                batch_data = []
-                for line in lines:
-                    if '="' in line:
-                        data_str = line.split('="')[1].split('"')[0]
-                        parts = data_str.split('~')
-                        if len(parts) > 44:
-                            batch_data.append({
-                                '代码': parts[2],
-                                '名称': parts[1],
-                                '最新价': extract_float(parts[3]),
-                                '涨跌幅': extract_float(parts[32]),
-                                '成交量': extract_float(parts[6]) * 100,
-                                '成交额': extract_float(parts[37]) * 10000, 
-                                '换手率': extract_float(parts[38]),
-                                '流通市值': extract_float(parts[44]), 
-                            })
-                return batch_data
-            except: return []
+            res = requests_get_with_retry(url)
+            batch_data = []
+            if res:
+                try:
+                    res.encoding = 'gbk'
+                    lines = res.text.strip().split(';')
+                    for line in lines:
+                        if '="' in line:
+                            data_str = line.split('="')[1].split('"')[0]
+                            parts = data_str.split('~')
+                            if len(parts) > 44:
+                                batch_data.append({
+                                    '代码': parts[2], '名称': parts[1], '最新价': extract_float(parts[3]),
+                                    '涨跌幅': extract_float(parts[32]), '成交额': extract_float(parts[37]) * 10000, 
+                                    '换手率': extract_float(parts[38]), '流通市值': extract_float(parts[44])
+                                })
+                except: pass
+            time.sleep(0.1) # 强制延迟，防止触发防火墙
+            return batch_data
         
         batches = [codes[i:i+batch_size] for i in range(0, len(codes), batch_size)]
-        with ThreadPoolExecutor(max_workers=10) as executor:
+        # 线程数降到 3，安全第一
+        with ThreadPoolExecutor(max_workers=3) as executor:
             futures = [executor.submit(fetch_batch, batch) for batch in batches]
             for future in futures:
                 results.extend(future.result())
                 
         if results:
             return pd.DataFrame(results), None
-        return pd.DataFrame(), "接口未返回数据"
+        return pd.DataFrame(), "接口被限流，请稍后重试或点击左侧清除缓存。"
     except Exception as e:
-        return pd.DataFrame(), f"全市场获取失败: {str(e)[:30]}"
+        return pd.DataFrame(), f"获取失败: {str(e)[:30]}"
 
+# K线接口：带请求头 + 多级容错
 @st.cache_data(ttl=300, show_spinner=False) 
 def get_stock_hist(symbol_code):
     symbol_code = str(symbol_code).zfill(6)
+    
+    # 1. 腾讯接口
     try:
         symbol = "sh" + symbol_code if symbol_code.startswith('6') else "sz" + symbol_code
         url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},day,,,120,qfq"
-        res = requests.get(url, timeout=5).json()
-        if res.get('code') == 0 and 'data' in res and symbol in res['data']:
-            kline_data = res['data'][symbol].get('qfqday') or res['data'][symbol].get('day')
-            if kline_data:
-                df = pd.DataFrame(kline_data).iloc[:, :6]
-                df.columns = ['日期', '开盘', '收盘', '最高', '最低', '成交量']
-                df['成交量'] = pd.to_numeric(df['成交量'], errors='coerce') * 100 
-                for col in ['开盘', '收盘', '最高', '最低']:
-                    df[col] = pd.to_numeric(df[col], errors='coerce')
-                df["日期"] = pd.to_datetime(df["日期"])
-                return df.tail(120).copy()
+        res = requests_get_with_retry(url)
+        if res:
+            data = res.json()
+            if data.get('code') == 0 and 'data' in data and symbol in data['data']:
+                kline_data = data['data'][symbol].get('qfqday') or data['data'][symbol].get('day')
+                if kline_data:
+                    df = pd.DataFrame(kline_data).iloc[:, :6]
+                    df.columns = ['日期', '开盘', '收盘', '最高', '最低', '成交量']
+                    df['成交量'] = pd.to_numeric(df['成交量'], errors='coerce') * 100 
+                    for col in ['开盘', '收盘', '最高', '最低']:
+                        df[col] = pd.to_numeric(df[col], errors='coerce')
+                    df["日期"] = pd.to_datetime(df["日期"])
+                    return df.tail(120).copy()
     except: pass
+
+    # 2. 新浪兜底
+    try:
+        symbol = "sh" + symbol_code if symbol_code.startswith('6') else "sz" + symbol_code
+        df = ak.stock_zh_a_hist_sina(symbol=symbol)
+        if df is not None and not df.empty:
+            df = df.rename(columns={"date":"日期", "open":"开盘", "close":"收盘", "high":"最高", "low":"最低", "volume":"成交量"})
+            df["日期"] = pd.to_datetime(df["日期"])
+            return df.tail(120).copy()
+    except: pass
+    
+    # 3. 东财兜底
+    try:
+        df = ak.stock_zh_a_hist(symbol=symbol_code, period="daily", adjust="qfq")
+        if df is not None and not df.empty:
+            df = df.rename(columns={"日期":"日期", "开盘":"开盘", "收盘":"收盘", "最高":"最高", "最低":"最低", "成交量":"成交量"})
+            df["日期"] = pd.to_datetime(df["日期"])
+            return df.tail(120).copy()
+    except: pass
+    
     return None
 
 def calc_technical_indicators(df):
@@ -214,7 +253,8 @@ with tab1:
                         return {"代码": code, "名称": row['名称'], "最新价": latest['收盘'], "涨跌幅(%)": row['涨跌幅_数值'], "换手率(%)": row.get('换手率', 0.0), "策略": "突破" if is_breakout else "龙回头", "量比": round(latest['成交量']/latest['VOL_MA5'], 2)}
                     return None
                 
-                with ThreadPoolExecutor(max_workers=10) as executor:
+                # 并发降到 5，保证稳定
+                with ThreadPoolExecutor(max_workers=5) as executor:
                     futures = [executor.submit(analyze_candidate, row) for _, row in candidates.iterrows()]
                     for future in futures:
                         res = future.result()
@@ -252,7 +292,7 @@ with tab2:
         st.dataframe(df_show, use_container_width=True, hide_index=True)
 
 # ------------------------------------------
-# Tab 3: 个股诊断 (修复换手率)
+# Tab 3: 个股诊断
 # ------------------------------------------
 with tab3:
     st.markdown("### 📊 极速个股诊断与交易计划")
@@ -271,7 +311,7 @@ with tab3:
         rt = get_single_realtime_quote(code)
         
         if data is None or data.empty:
-            st.error(f"❌ 无法获取 {code} 的K线数据。")
+            st.error(f"❌ 无法获取 {code} 的K线数据。可能是代码错误或接口超时，请稍后重试。")
         else:
             if rt is not None:
                 last_date = data.iloc[-1]['日期'].date()
@@ -287,8 +327,6 @@ with tab3:
             prev = data.iloc[-2] if len(data) > 1 else latest
             
             stock_name = rt['name'] if rt else "未知"
-            
-            # 【核心修复】：直接读取单股接口返回的换手率！
             turnover = rt['turnover'] if rt else 0.0
 
             vol_ratio = latest['成交量'] / latest['VOL_MA5'] if latest['VOL_MA5'] > 0 else 0
@@ -392,7 +430,7 @@ with tab4:
                         vol_ratio = round(latest['成交量'] / latest['VOL_MA5'], 2) if latest['VOL_MA5'] > 0 else 1.0
                         return {"代码": code, "名称": row['名称'], "最新价": latest['收盘'], "涨跌幅": row['涨跌幅_数值'], "换手率(%)": row['换手率_数值'], "量比": vol_ratio, "流通市值(亿)": round(row['流通市值_数值'], 2)}
                     
-                    with ThreadPoolExecutor(max_workers=10) as executor:
+                    with ThreadPoolExecutor(max_workers=5) as executor:
                         for future in [executor.submit(check_overnight, row) for _, row in step_final.iterrows()]:
                             res = future.result()
                             if res: results.append(res)
@@ -423,7 +461,7 @@ with tab5:
                 
                 cond_clean = (~spot_df['名称'].str.contains('ST|退', na=False)) & (~spot_df['代码'].str.startswith(('8', '4', '688')))
                 cond_turnover = (spot_df['换手率_数值'] >= 1.0) & (spot_df['换手率_数值'] <= 20.0)
-                active_pool = spot_df[cond_clean & cond_turnover].sort_values(by='成交额_数值', ascending=False).head(500).copy()
+                active_pool = spot_df[cond_clean & cond_turnover].sort_values(by='成交额_数值', ascending=False).head(300).copy()
                 
                 results = []; total = len(active_pool)
                 def calc_vol_ratio_and_tag(row):
@@ -442,7 +480,7 @@ with tab5:
                         return {"代码": code, "名称": row['名称'], "最新价": extract_float(row.get('最新价', 0)), "涨跌幅(%)": row['涨跌幅_数值'], "量比": vol_ratio, "换手率(%)": round(tr, 2), "操作建议": strategy}
                     return None
                 
-                with ThreadPoolExecutor(max_workers=10) as executor:
+                with ThreadPoolExecutor(max_workers=5) as executor:
                     futures = {executor.submit(calc_vol_ratio_and_tag, row): i for i, (_, row) in enumerate(active_pool.iterrows())}
                     completed = 0
                     for future in futures:
