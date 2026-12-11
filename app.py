@@ -5,6 +5,7 @@ import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 # ==========================================
@@ -15,7 +16,7 @@ hide_menu_style = "<style>#MainMenu {visibility: hidden;} footer {visibility: hi
 st.markdown(hide_menu_style, unsafe_allow_html=True)
 
 st.title("📈 神秘代码检测系统V1")
-st.caption("冠希独家制作")
+st.caption("冠希独家制作 | 实时动态版")
 
 # ==========================================
 # 2. 核心工具函数
@@ -48,20 +49,21 @@ def find_col(df, keywords):
     return None
 
 # ==========================================
-# 3. 数据获取与计算函数
+# 3. 数据获取与计算函数 (已优化实时性)
 # ==========================================
-# 获取全市场数据（新浪，极稳，不封IP）
-@st.cache_data(ttl=300, show_spinner=False)
+
+# 【优化1】新浪快照：去掉缓存或极短缓存，保证获取到的是最新价格
+@st.cache_data(ttl=10, show_spinner=False) 
 def get_sina_market_spot():
     try:
         df = ak.stock_zh_a_spot_sina()
-        # 新浪代码格式: sh600000 -> 600000
         df['代码'] = df['代码'].astype(str).str[2:]
         return df, None
     except Exception as e:
         return pd.DataFrame(), f"新浪快照失败: {e}"
 
-@st.cache_data(ttl=300, show_spinner=False)
+# 【优化2】同花顺资金：缩短到30秒，保证盘中资金流向相对实时
+@st.cache_data(ttl=30, show_spinner=False) 
 def get_ths_fund_radar():
     try:
         industry_df = ak.stock_fund_flow_industry_ths(symbol="即时")
@@ -109,7 +111,8 @@ def get_stock_name(code):
         return str(res[0]) if len(res) > 0 else "未知"
     except: return "未知"
 
-@st.cache_data(ttl=1800, show_spinner=False)
+# 【优化3】个股K线：分钟级缓存，2分钟自动过期，防止盘中一直拿昨天的收盘价
+@st.cache_data(ttl=120, show_spinner=False) 
 def get_stock_hist(symbol_code):
     try:
         symbol_code = symbol_code.replace('sh', '').replace('sz', '')
@@ -120,7 +123,7 @@ def get_stock_hist(symbol_code):
         return df.tail(120) 
     except: return None
 
-@st.cache_data(ttl=600, show_spinner=False)
+@st.cache_data(ttl=300, show_spinner=False)
 def get_single_stock_mv(symbol_code):
     try:
         df = ak.stock_individual_info_em(symbol=symbol_code)
@@ -153,6 +156,8 @@ if 'scan_res' not in st.session_state: st.session_state.scan_res = None
 if 'diag_res' not in st.session_state: st.session_state.diag_res = None
 if 'overnight_res' not in st.session_state: st.session_state.overnight_res = None
 if 'volume_res' not in st.session_state: st.session_state.volume_res = None
+if 'radar_inds' not in st.session_state: st.session_state.radar_inds = pd.DataFrame()
+if 'radar_stocks' not in st.session_state: st.session_state.radar_stocks = pd.DataFrame()
 
 # ==========================================
 # 5. UI 构建
@@ -160,12 +165,12 @@ if 'volume_res' not in st.session_state: st.session_state.volume_res = None
 tab1, tab2, tab3, tab4, tab5 = st.tabs(["🎯 短线优选池", "💰 资金雷达", "📊 个股诊断", "🌙 一夜持股法", "⚡ 量价异动雷达"])
 
 # ------------------------------------------
-# Tab 1: 短线优选池 (保持原样)
+# Tab 1: 短线优选池
 # ------------------------------------------
 with tab1:
     st.markdown("### 🎯 技术面与资金面共振优选池")
     if st.button("🚀 启动短线扫描", type="primary", use_container_width=True):
-        with st.spinner("正在计算..."):
+        with st.spinner("正在获取最新数据并计算..."):
             _, stock_df, err = get_ths_fund_radar()
             if err or stock_df.empty: st.session_state.scan_res = "error_fetch"
             else:
@@ -207,18 +212,19 @@ with tab1:
             st.dataframe(st.session_state.scan_res.sort_values("涨跌幅(%)", ascending=False), use_container_width=True, hide_index=True)
 
 # ------------------------------------------
-# Tab 2: 资金雷达 (保持原样)
+# Tab 2: 资金雷达
 # ------------------------------------------
 with tab2:
     st.markdown("### 💰 资金面：同花顺资金雷达")
     if st.button("刷新资金雷达", type="primary"):
-        with st.spinner("加载中..."):
+        with st.spinner("加载最新资金流向..."):
             top_inds, stock_df, err = get_ths_fund_radar()
             if not err:
                 st.session_state.radar_inds = top_inds
                 st.session_state.radar_stocks = stock_df
+                st.success(f"数据已更新 (时间: {time.strftime('%H:%M:%S')})")
             else: st.error(err)
-    if 'radar_inds' in st.session_state and not st.session_state.radar_inds.empty:
+    if not st.session_state.radar_inds.empty:
         st.subheader("🔥 热门行业 TOP 5")
         cols = st.columns(5)
         for i, (_, row) in enumerate(st.session_state.radar_inds.iterrows()):
@@ -231,7 +237,7 @@ with tab2:
         st.dataframe(df_show, use_container_width=True, hide_index=True)
 
 # ------------------------------------------
-# Tab 3: 个股诊断 (保持原样)
+# Tab 3: 个股诊断
 # ------------------------------------------
 with tab3:
     st.markdown("### 📊 个股深度诊断与交易计划")
@@ -244,7 +250,7 @@ with tab3:
         if not code.strip(): st.warning("⚠️ 请输入股票代码！")
         else:
             code_clean = code.strip().zfill(6)
-            with st.spinner("计算中..."):
+            with st.spinner("正在获取最新K线与指标..."):
                 data = get_stock_hist(code_clean)
                 if data is None or data.empty: st.session_state.diag_res = "error"
                 else:
@@ -302,20 +308,19 @@ with tab3:
             st.plotly_chart(fig, use_container_width=True)
 
 # ------------------------------------------
-# Tab 4: 一夜持股法 (引入新浪全市场快照 + 漏斗提示)
+# Tab 4: 一夜持股法 (实时快照优化)
 # ------------------------------------------
 with tab4:
     st.markdown("### 🌙 一夜持股法 (尾盘 14:30 狙击)")
     st.info("逻辑：涨幅 2%-5% · 换手率 5%-10% · 真实市值 50-200亿 · 强于大盘 · 台阶放量。")
     
     if st.button("🚀 启动一夜持股法扫描", type="primary", use_container_width=True):
-        with st.spinner("正在获取新浪全市场数据，并进行漏斗过滤..."):
+        with st.spinner("正在获取最新全市场数据，并进行漏斗过滤..."):
             try:
                 spot_df, err = get_sina_market_spot()
                 if err or spot_df.empty:
                     st.error(f"获取全市场快照失败: {err}")
                 else:
-                    # 提取大盘涨幅
                     try:
                         index_df = ak.stock_zh_index_spot_ths(symbol="上证系列指数")
                         sh_pct = extract_float(index_df[index_df['名称'] == '上证指数']['涨跌幅'].values[0])
@@ -324,19 +329,16 @@ with tab4:
                     spot_df['涨跌幅_数值'] = spot_df['涨跌幅'].apply(extract_float)
                     spot_df['换手率_数值'] = spot_df['换手率'].apply(extract_float) if '换手率' in spot_df else 0.0
                     
-                    # 漏斗 1：基础清洗和涨幅
                     cond_clean = (~spot_df['名称'].str.contains('ST|退', na=False)) & (~spot_df['代码'].str.startswith(('8', '4', '688')))
                     cond_pct = (spot_df['涨跌幅_数值'] >= 2.0) & (spot_df['涨跌幅_数值'] <= 5.0)
                     step1 = spot_df[cond_clean & cond_pct].copy()
                     
-                    # 漏斗 2：换手率
                     cond_turnover = (step1['换手率_数值'] >= 5.0) & (step1['换手率_数值'] <= 10.0)
                     step2 = step1[cond_turnover].copy()
                     
                     if step2.empty:
                         st.warning("⚠️ 漏斗提示：全市场没有满足【涨幅2-5% + 换手率5-10%】的股票。")
                     else:
-                        # 漏斗 3：并发获取真实市值
                         def fetch_mv(row):
                             mv = get_single_stock_mv(row['代码'])
                             row['流通市值_亿'] = mv
@@ -347,14 +349,13 @@ with tab4:
                             step2_list = [f.result() for f in futures if f.result() is not None]
                         
                         step3 = pd.DataFrame(step2_list)
-                        step3 = step3[step3['流通市值_亿'] > 0] # 剔除取不到市值的
+                        step3 = step3[step3['流通市值_亿'] > 0] 
                         cond_mv = (step3['流通市值_亿'] >= 50) & (step3['流通市值_亿'] <= 200)
                         step4 = step3[cond_mv].copy()
                         
                         if step4.empty:
                             st.warning("⚠️ 漏斗提示：换手达标的股票中，没有市值在【50-200亿】区间的。")
                         else:
-                            # 漏斗 4：K线形态（均线多头、台阶放量等）
                             results = []
                             def check_overnight(row):
                                 code = row['代码']; hist = get_stock_hist(code)
@@ -387,14 +388,14 @@ with tab4:
 
     if st.session_state.overnight_res is not None:
         if isinstance(st.session_state.overnight_res, str):
-            pass # 异常或空数据在扫描时已经提示了
+            pass
         else:
             res_df = st.session_state.overnight_res.sort_values("涨跌幅", ascending=False)
             st.success(f"✅ 扫描完毕！共发现 {len(res_df)} 只符合『一夜持股法』的标的：")
             st.dataframe(res_df, use_container_width=True, hide_index=True)
 
 # ------------------------------------------
-# Tab 5: ⚡ 量价异动雷达 (引入新浪全市场快照 + 漏斗提示)
+# Tab 5: ⚡ 量价异动雷达 (实时快照优化)
 # ------------------------------------------
 with tab5:
     st.markdown("### ⚡ 量价异动雷达 (量比 x 换手率)")
@@ -407,7 +408,7 @@ with tab5:
     """)
     
     if st.button("🚀 启动量价雷达扫描", type="primary", use_container_width=True):
-        progress_bar = st.progress(0, text="正在获取新浪全市场数据...")
+        progress_bar = st.progress(0, text="正在获取最新全市场数据...")
         
         try:
             spot_df, err = get_sina_market_spot()
@@ -418,12 +419,9 @@ with tab5:
                 spot_df['换手率_数值'] = spot_df['换手率'].apply(extract_float) if '换手率' in spot_df else 0.0
                 spot_df['涨跌幅_数值'] = spot_df['涨跌幅'].apply(extract_float)
                 
-                # 基础过滤
                 cond_clean = (~spot_df['名称'].str.contains('ST|退', na=False)) & (~spot_df['代码'].str.startswith(('8', '4', '688')))
                 cond_turnover = (spot_df['换手率_数值'] >= 1.0) & (spot_df['换手率_数值'] <= 20.0)
                 
-                # 为了速度，我们先对全市场进行并发拉取K线计算真实量比。
-                # 但全市场有5000只，太多。我们先用成交额排个序，取前800只活跃的（包含了绝大多数异动股）
                 if '成交额' in spot_df.columns:
                     spot_df['成交额_数值'] = spot_df['成交额'].apply(extract_float)
                     active_pool = spot_df[cond_clean & cond_turnover].sort_values(by='成交额_数值', ascending=False).head(800).copy()
