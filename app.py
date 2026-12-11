@@ -7,6 +7,7 @@ from plotly.subplots import make_subplots
 import re
 import time
 import requests
+import random
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor
@@ -15,12 +16,12 @@ from streamlit_autorefresh import st_autorefresh
 # ==========================================
 # 1. 页面基础配置与时间工具
 # ==========================================
-st.set_page_config(page_title="神秘代码检测系统V1", page_icon="📈", layout="wide")
+st.set_page_config(page_title="神秘代码检测系统V1.1", page_icon="📈", layout="wide")
 hide_menu_style = "<style>#MainMenu {visibility: hidden;} footer {visibility: hidden;}</style>"
 st.markdown(hide_menu_style, unsafe_allow_html=True)
 
-st.title("📈 神秘代码检测系统V1")
-st.caption("冠希独家制作 | 🛡️ 极致防封版 | 🌐 动态伪装请求头")
+st.title("📈 神秘代码检测系统V1.1")
+st.caption("冠希独家制作 | 🛡️ 极致防封版 | ⚡ 实时盘口动态合并")
 
 def get_bj_time():
     return datetime.now(ZoneInfo("Asia/Shanghai")).strftime('%H:%M:%S')
@@ -48,7 +49,6 @@ if auto_refresh:
 # ==========================================
 # 3. 核心工具函数与全局请求头
 # ==========================================
-# 伪装成真实的 Chrome 浏览器，防止被识别为爬虫
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     "Referer": "https://gu.qq.com/"
@@ -61,7 +61,6 @@ def extract_float(val):
     return float(match.group()) if match else 0.0
 
 def requests_get_with_retry(url, timeout=5, retries=3):
-    """带有重试机制的 Requests 请求"""
     for i in range(retries):
         try:
             res = requests.get(url, headers=HEADERS, timeout=timeout)
@@ -75,8 +74,9 @@ def requests_get_with_retry(url, timeout=5, retries=3):
     return None
 
 # ==========================================
-# 4. 数据获取
+# 4. 数据获取核心重构（盘口合并 + 防封）
 # ==========================================
+
 # 单股极速行情
 @st.cache_data(ttl=3, show_spinner=False)
 def get_single_realtime_quote(code):
@@ -100,15 +100,14 @@ def get_single_realtime_quote(code):
         except: pass
     return None
 
-# 全市场快照 (降低并发 + 延迟防封)
+# 全市场快照 (安全防封版)
 @st.cache_data(ttl=30, show_spinner=False) 
 def get_market_spot():
     try:
         stock_info = ak.stock_info_a_code_name()
         codes = stock_info['code'].astype(str).tolist()
-        
         results = []
-        batch_size = 50 # 减小批次
+        batch_size = 50
         
         def fetch_batch(batch_codes):
             symbols = ",".join(["sh" + c if c.startswith('6') else "sz" + c for c in batch_codes])
@@ -130,12 +129,12 @@ def get_market_spot():
                                     '换手率': extract_float(parts[38]), '流通市值': extract_float(parts[44])
                                 })
                 except: pass
-            time.sleep(0.1) # 强制延迟，防止触发防火墙
+            time.sleep(random.uniform(0.2, 0.4)) # 增加随机休眠
             return batch_data
         
         batches = [codes[i:i+batch_size] for i in range(0, len(codes), batch_size)]
-        # 线程数降到 3，安全第一
-        with ThreadPoolExecutor(max_workers=3) as executor:
+        # 线程数降到 2，防止被封
+        with ThreadPoolExecutor(max_workers=2) as executor:
             futures = [executor.submit(fetch_batch, batch) for batch in batches]
             for future in futures:
                 results.extend(future.result())
@@ -146,10 +145,11 @@ def get_market_spot():
     except Exception as e:
         return pd.DataFrame(), f"获取失败: {str(e)[:30]}"
 
-# K线接口：带请求头 + 多级容错
-@st.cache_data(ttl=300, show_spinner=False) 
+# 历史K线接口（带实时合并）
+@st.cache_data(ttl=60, show_spinner=False) 
 def get_stock_hist(symbol_code):
     symbol_code = str(symbol_code).zfill(6)
+    df = None
     
     # 1. 腾讯接口
     try:
@@ -167,27 +167,34 @@ def get_stock_hist(symbol_code):
                     for col in ['开盘', '收盘', '最高', '最低']:
                         df[col] = pd.to_numeric(df[col], errors='coerce')
                     df["日期"] = pd.to_datetime(df["日期"])
-                    return df.tail(120).copy()
     except: pass
 
     # 2. 新浪兜底
-    try:
-        symbol = "sh" + symbol_code if symbol_code.startswith('6') else "sz" + symbol_code
-        df = ak.stock_zh_a_hist_sina(symbol=symbol)
-        if df is not None and not df.empty:
-            df = df.rename(columns={"date":"日期", "open":"开盘", "close":"收盘", "high":"最高", "low":"最低", "volume":"成交量"})
-            df["日期"] = pd.to_datetime(df["日期"])
-            return df.tail(120).copy()
-    except: pass
+    if df is None or df.empty:
+        try:
+            symbol = "sh" + symbol_code if symbol_code.startswith('6') else "sz" + symbol_code
+            df = ak.stock_zh_a_hist_sina(symbol=symbol)
+            if df is not None and not df.empty:
+                df = df.rename(columns={"date":"日期", "open":"开盘", "close":"收盘", "high":"最高", "low":"最低", "volume":"成交量"})
+                df["日期"] = pd.to_datetime(df["日期"])
+        except: pass
     
-    # 3. 东财兜底
-    try:
-        df = ak.stock_zh_a_hist(symbol=symbol_code, period="daily", adjust="qfq")
-        if df is not None and not df.empty:
-            df = df.rename(columns={"日期":"日期", "开盘":"开盘", "收盘":"收盘", "最高":"最高", "最低":"最低", "成交量":"成交量"})
-            df["日期"] = pd.to_datetime(df["日期"])
-            return df.tail(120).copy()
-    except: pass
+    # 3. 核心：合并今日实时盘口
+    if df is not None and not df.empty:
+        rt = get_single_realtime_quote(symbol_code)
+        if rt is not None and rt['price'] > 0:
+            today = get_bj_date()
+            last_date = df.iloc[-1]['日期'].date()
+            
+            # 如果历史最后一天不是今天，把今天的实时数据拼上去
+            if last_date < today:
+                new_row = pd.DataFrame([{"日期": pd.Timestamp(today), "开盘": rt['open'], "收盘": rt['price'], "最高": rt['high'], "最低": rt['low'], "成交量": rt['volume']}])
+                df = pd.concat([df, new_row], ignore_index=True)
+            # 如果是同一天，直接覆盖今天的K线，实现盘中动态更新
+            elif last_date == today:
+                df.loc[df.index[-1], ['收盘', '最高', '最低', '开盘', '成交量']] = [rt['price'], rt['high'], rt['low'], rt['open'], rt['volume']]
+                
+        return df.tail(120).copy()
     
     return None
 
@@ -231,13 +238,18 @@ with tab1:
                 spot_df = spot_df[~spot_df['代码'].str.startswith(('8', '4', '688'))]
                 spot_df['涨跌幅_数值'] = spot_df['涨跌幅'].apply(extract_float)
                 
+                # 筛选涨幅前 80
                 candidates = spot_df[spot_df['涨跌幅_数值'] > 1.0].head(80)
                 results = []
                 
                 def analyze_candidate(row):
-                    code = row['代码']; hist = get_stock_hist(code)
+                    code = row['代码']
+                    time.sleep(random.uniform(0.1, 0.3)) # 降速防封
+                    hist = get_stock_hist(code)
                     if hist is None or len(hist) < 30: return None
-                    hist = calc_technical_indicators(hist); latest = hist.iloc[-1]
+                    
+                    hist = calc_technical_indicators(hist)
+                    latest = hist.iloc[-1]
                     is_bull = latest['MA5'] > latest['MA10'] > latest['MA20']
                     is_vol_up = latest['成交量'] > (latest['VOL_MA5'] * 1.2)
                     is_macd_good = latest['DIF'] > latest['DEA'] or latest['MACD'] > 0
@@ -253,8 +265,8 @@ with tab1:
                         return {"代码": code, "名称": row['名称'], "最新价": latest['收盘'], "涨跌幅(%)": row['涨跌幅_数值'], "换手率(%)": row.get('换手率', 0.0), "策略": "突破" if is_breakout else "龙回头", "量比": round(latest['成交量']/latest['VOL_MA5'], 2)}
                     return None
                 
-                # 并发降到 5，保证稳定
-                with ThreadPoolExecutor(max_workers=5) as executor:
+                # 并发降至 2，保证稳定
+                with ThreadPoolExecutor(max_workers=2) as executor:
                     futures = [executor.submit(analyze_candidate, row) for _, row in candidates.iterrows()]
                     for future in futures:
                         res = future.result()
@@ -313,15 +325,6 @@ with tab3:
         if data is None or data.empty:
             st.error(f"❌ 无法获取 {code} 的K线数据。可能是代码错误或接口超时，请稍后重试。")
         else:
-            if rt is not None:
-                last_date = data.iloc[-1]['日期'].date()
-                today = get_bj_date()
-                if last_date < today:
-                    new_row = pd.DataFrame([{"日期": pd.Timestamp(today), "开盘": rt['open'], "收盘": rt['price'], "最高": rt['high'], "最低": rt['low'], "成交量": rt['volume']}])
-                    data = pd.concat([data, new_row], ignore_index=True)
-                else:
-                    data.loc[data.index[-1], ['收盘', '最高', '最低', '开盘', '成交量']] = [rt['price'], rt['high'], rt['low'], rt['open'], rt['volume']]
-            
             data = calc_technical_indicators(data)
             latest = data.iloc[-1]
             prev = data.iloc[-2] if len(data) > 1 else latest
@@ -418,7 +421,9 @@ with tab4:
                 else:
                     results = []
                     def check_overnight(row):
-                        code = row['代码']; hist = get_stock_hist(code)
+                        code = row['代码']
+                        time.sleep(random.uniform(0.1, 0.3))
+                        hist = get_stock_hist(code)
                         if hist is None or len(hist) < 20: return None
                         hist = calc_technical_indicators(hist); latest = hist.iloc[-1]
                         if not (latest['MA5'] > latest['MA10'] > latest['MA20']): return None
@@ -430,7 +435,7 @@ with tab4:
                         vol_ratio = round(latest['成交量'] / latest['VOL_MA5'], 2) if latest['VOL_MA5'] > 0 else 1.0
                         return {"代码": code, "名称": row['名称'], "最新价": latest['收盘'], "涨跌幅": row['涨跌幅_数值'], "换手率(%)": row['换手率_数值'], "量比": vol_ratio, "流通市值(亿)": round(row['流通市值_数值'], 2)}
                     
-                    with ThreadPoolExecutor(max_workers=5) as executor:
+                    with ThreadPoolExecutor(max_workers=2) as executor:
                         for future in [executor.submit(check_overnight, row) for _, row in step_final.iterrows()]:
                             res = future.result()
                             if res: results.append(res)
@@ -465,7 +470,9 @@ with tab5:
                 
                 results = []; total = len(active_pool)
                 def calc_vol_ratio_and_tag(row):
-                    code = row['代码']; hist = get_stock_hist(code)
+                    code = row['代码']
+                    time.sleep(random.uniform(0.1, 0.3))
+                    hist = get_stock_hist(code)
                     if hist is None or len(hist) < 10: return None
                     latest = calc_technical_indicators(hist).iloc[-1]
                     vol_ratio = round(latest['成交量'] / latest['VOL_MA5'], 2) if latest['VOL_MA5'] > 0 else 0.0
@@ -480,7 +487,7 @@ with tab5:
                         return {"代码": code, "名称": row['名称'], "最新价": extract_float(row.get('最新价', 0)), "涨跌幅(%)": row['涨跌幅_数值'], "量比": vol_ratio, "换手率(%)": round(tr, 2), "操作建议": strategy}
                     return None
                 
-                with ThreadPoolExecutor(max_workers=5) as executor:
+                with ThreadPoolExecutor(max_workers=2) as executor:
                     futures = {executor.submit(calc_vol_ratio_and_tag, row): i for i, (_, row) in enumerate(active_pool.iterrows())}
                     completed = 0
                     for future in futures:
