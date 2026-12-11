@@ -7,6 +7,7 @@ from plotly.subplots import make_subplots
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from streamlit_autorefresh import st_autorefresh  # <-- 引入自动刷新
 
 # ==========================================
 # 1. 页面基础配置
@@ -16,10 +17,29 @@ hide_menu_style = "<style>#MainMenu {visibility: hidden;} footer {visibility: hi
 st.markdown(hide_menu_style, unsafe_allow_html=True)
 
 st.title("📈 神秘代码检测系统V1")
-st.caption("冠希独家制作 | 实时动态版")
+st.caption("冠希独家制作 | ⏱️ 实时动态版")
 
 # ==========================================
-# 2. 核心工具函数
+# 2. 实时刷新与缓存管理机制 (核心改动)
+# ==========================================
+# 在侧边栏放置刷新控制
+with st.sidebar:
+    st.header("⚙️ 实时数据控制")
+    auto_refresh = st.checkbox("开启自动刷新 (仅限交易时段)", value=False)
+    refresh_interval = st.select_slider("刷新频率 (秒)", options=[5, 10, 30, 60], value=10)
+    
+    if st.button("🗑️ 强制清除缓存并刷新", use_container_width=True):
+        st.cache_data.clear() # 彻底清空流媒体缓存
+        st.rerun()
+        
+    st.caption(f"当前系统时间: {time.strftime('%H:%M:%S')}")
+
+# 如果勾选了自动刷新，则每隔 N 秒重载页面
+if auto_refresh:
+    st_autorefresh(interval=refresh_interval * 1000, key="data_refresh")
+
+# ==========================================
+# 3. 核心工具函数
 # ==========================================
 def clean_money_to_yi(val):
     if pd.isna(val) or val == '' or val is None: return 0.0
@@ -49,11 +69,9 @@ def find_col(df, keywords):
     return None
 
 # ==========================================
-# 3. 数据获取与计算函数 (已优化实时性)
+# 4. 数据获取 (超时极短缓存)
 # ==========================================
-
-# 【优化1】新浪快照：去掉缓存或极短缓存，保证获取到的是最新价格
-@st.cache_data(ttl=10, show_spinner=False) 
+@st.cache_data(ttl=3, show_spinner=False) # 3秒缓存
 def get_sina_market_spot():
     try:
         df = ak.stock_zh_a_spot_sina()
@@ -62,42 +80,33 @@ def get_sina_market_spot():
     except Exception as e:
         return pd.DataFrame(), f"新浪快照失败: {e}"
 
-# 【优化2】同花顺资金：缩短到30秒，保证盘中资金流向相对实时
-@st.cache_data(ttl=30, show_spinner=False) 
+@st.cache_data(ttl=10, show_spinner=False) # 10秒缓存
 def get_ths_fund_radar():
     try:
         industry_df = ak.stock_fund_flow_industry_ths(symbol="即时")
         stock_df = ak.stock_fund_flow_individual_ths(symbol="即时")
-        
         top_inds = pd.DataFrame()
         if not industry_df.empty:
             m_col = find_col(industry_df, ['净额', '净流入'])
             if m_col:
                 industry_df['净额_亿'] = industry_df[m_col].apply(clean_money_to_yi)
                 top_inds = industry_df.sort_values(by='净额_亿', ascending=False).head(5)
-                
         if not stock_df.empty:
             c_col = find_col(stock_df, ['代码'])
             n_col = find_col(stock_df, ['名称', '简称'])
             if c_col: stock_df.rename(columns={c_col: '代码'}, inplace=True)
             if n_col: stock_df.rename(columns={n_col: '名称'}, inplace=True)
-            
             stock_df['代码'] = stock_df['代码'].astype(str).str.replace(r'\.0$', '', regex=True).str.zfill(6)
             stock_df['名称'] = stock_df['名称'].astype(str)
-            
             turnover_col = find_col(stock_df, ['换手率'])
-            if turnover_col:
-                stock_df['换手率'] = stock_df[turnover_col].apply(extract_float)
-            else:
-                stock_df['换手率'] = 0.0
-                
+            if turnover_col: stock_df['换手率'] = stock_df[turnover_col].apply(extract_float)
+            else: stock_df['换手率'] = 0.0
             inflow_col = find_col(stock_df, ['流入资金', '流入'])
             outflow_col = find_col(stock_df, ['流出资金', '流出'])
             if inflow_col and outflow_col:
                 stock_df['主力净流入_亿'] = stock_df[inflow_col].apply(clean_money_to_yi)
                 stock_df['主力净流出_亿'] = stock_df[outflow_col].apply(clean_money_to_yi)
                 stock_df['净额_亿'] = stock_df['主力净流入_亿'] - stock_df['主力净流出_亿']
-                
         return top_inds, stock_df, None
     except Exception as e:
         return pd.DataFrame(), pd.DataFrame(), str(e)
@@ -111,8 +120,8 @@ def get_stock_name(code):
         return str(res[0]) if len(res) > 0 else "未知"
     except: return "未知"
 
-# 【优化3】个股K线：分钟级缓存，2分钟自动过期，防止盘中一直拿昨天的收盘价
-@st.cache_data(ttl=120, show_spinner=False) 
+# 【注意】日K线接口改为 30 秒缓存
+@st.cache_data(ttl=30, show_spinner=False) 
 def get_stock_hist(symbol_code):
     try:
         symbol_code = symbol_code.replace('sh', '').replace('sz', '')
@@ -131,11 +140,7 @@ def get_single_stock_mv(symbol_code):
         mv = info_dict.get('流通市值', 0)
         if mv: return float(mv) / 100000000
     except: pass
-    try:
-        df = ak.stock_individual_info_ths(symbol=symbol_code)
-        info_dict = dict(zip(df['item'], df['value']))
-        return clean_money_to_yi(info_dict.get('流通市值', 0))
-    except: return 0.0
+    return 0.0
 
 def calc_technical_indicators(df):
     df["MA5"] = df["收盘"].rolling(5).mean()
@@ -150,7 +155,7 @@ def calc_technical_indicators(df):
     return df
 
 # ==========================================
-# 4. 初始化 Session State
+# 5. 初始化 Session State
 # ==========================================
 if 'scan_res' not in st.session_state: st.session_state.scan_res = None
 if 'diag_res' not in st.session_state: st.session_state.diag_res = None
@@ -160,7 +165,7 @@ if 'radar_inds' not in st.session_state: st.session_state.radar_inds = pd.DataFr
 if 'radar_stocks' not in st.session_state: st.session_state.radar_stocks = pd.DataFrame()
 
 # ==========================================
-# 5. UI 构建
+# 6. UI 构建
 # ==========================================
 tab1, tab2, tab3, tab4, tab5 = st.tabs(["🎯 短线优选池", "💰 资金雷达", "📊 个股诊断", "🌙 一夜持股法", "⚡ 量价异动雷达"])
 
@@ -237,7 +242,7 @@ with tab2:
         st.dataframe(df_show, use_container_width=True, hide_index=True)
 
 # ------------------------------------------
-# Tab 3: 个股诊断
+# Tab 3: 个股诊断 (加入盘中实时价覆盖)
 # ------------------------------------------
 with tab3:
     st.markdown("### 📊 个股深度诊断与交易计划")
@@ -254,6 +259,26 @@ with tab3:
                 data = get_stock_hist(code_clean)
                 if data is None or data.empty: st.session_state.diag_res = "error"
                 else:
+                    # 【终极修复】：解决盘中日线数据不更新的问题
+                    # 我们用当天的实时快照价格，去强制覆盖历史日线数据的最后一行。
+                    spot_df, _ = get_sina_market_spot()
+                    if not spot_df.empty and code_clean in spot_df['代码'].values:
+                        curr = spot_df[spot_df['代码'] == code_clean].iloc[0]
+                        curr_price = extract_float(curr.get('最新价', 0))
+                        curr_vol = extract_float(curr.get('成交量', 0))
+                        curr_high = extract_float(curr.get('最高', 0))
+                        curr_low = extract_float(curr.get('最低', 0))
+                        curr_open = extract_float(curr.get('今开', 0))
+                        
+                        if curr_price > 0:
+                            # 强制用实时数据覆盖最后一行
+                            data.loc[data.index[-1], '收盘'] = curr_price
+                            data.loc[data.index[-1], '开盘'] = curr_open if curr_open > 0 else curr_price
+                            data.loc[data.index[-1], '最高'] = curr_high if curr_high > 0 else curr_price
+                            data.loc[data.index[-1], '最低'] = curr_low if curr_low > 0 else curr_price
+                            if curr_vol > 0:
+                                data.loc[data.index[-1], '成交量'] = curr_vol
+
                     data = calc_technical_indicators(data)
                     latest = data.iloc[-1]; prev = data.iloc[-2]
                     stock_name = get_stock_name(code_clean)
@@ -274,13 +299,14 @@ with tab3:
                     else:
                         pos, buy, sl, tp = "2-3成", f"{latest['MA20']:.2f} 附近低吸", f"{latest['收盘'] * 0.95:.2f}", f"{latest['收盘'] * 1.05:.2f}"
                         summary, color = "处于震荡期，需等待放量突破方向。", "warning"
-                    st.session_state.diag_res = {"data": data, "latest": latest, "name": stock_name, "turnover": turnover, "vol_ratio": vol_ratio, "vol_status": vol_status, "pct_change": pct_change, "summary": summary, "color": color, "position": pos, "buy": buy, "sl": sl, "tp": tp, "code": code_clean}
+                    st.session_state.diag_res = {"data": data, "latest": latest, "name": stock_name, "turnover": turnover, "vol_ratio": vol_ratio, "vol_status": vol_status, "pct_change": pct_change, "summary": summary, "color": color, "position": pos, "buy": buy, "sl": sl, "tp": tp, "code": code_clean, "update_time": time.strftime('%H:%M:%S')}
     if st.session_state.diag_res is not None:
         if st.session_state.diag_res == "error": st.error("代码错误或无数据。")
         else:
             r = st.session_state.diag_res
             data, latest = r["data"], r["latest"]
             st.subheader(f"📊 {r['name']} ({r['code']}) - 深度诊断")
+            st.caption(f"数据更新时间: {r['update_time']}")
             c1, c2, c3, c4 = st.columns(4)
             c1.metric("现价", f"{latest['收盘']:.2f}", f"{r['pct_change']:.2f}%")
             c2.metric("最高/最低", f"{latest['最高']:.2f} / {latest['最低']:.2f}")
@@ -308,7 +334,7 @@ with tab3:
             st.plotly_chart(fig, use_container_width=True)
 
 # ------------------------------------------
-# Tab 4: 一夜持股法 (实时快照优化)
+# Tab 4: 一夜持股法
 # ------------------------------------------
 with tab4:
     st.markdown("### 🌙 一夜持股法 (尾盘 14:30 狙击)")
@@ -395,7 +421,7 @@ with tab4:
             st.dataframe(res_df, use_container_width=True, hide_index=True)
 
 # ------------------------------------------
-# Tab 5: ⚡ 量价异动雷达 (实时快照优化)
+# Tab 5: ⚡ 量价异动雷达
 # ------------------------------------------
 with tab5:
     st.markdown("### ⚡ 量价异动雷达 (量比 x 换手率)")
